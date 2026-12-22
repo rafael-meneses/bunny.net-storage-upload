@@ -1,9 +1,8 @@
-﻿namespace BunnyUploader
+namespace BunnyUploader
 {
     public class BunnyPullZone
     {
-        public int Id { get; set; }
-        public string Name { get; set; }
-        public bool Enabled { get; set; }
+        public long Id { get; set; }
+        public string? Name { get; set; }
     }
 }

@@ -1,12 +1,13 @@
-﻿namespace BunnyUploader
+namespace BunnyUploader
 {
     public class BunnyStorageZone
     {
-        public int Id { get; set; }
-        public string Name { get; set; }
-        public string Password { get; set; }
-        public string Region { get; set; }
+        public long Id { get; set; }
+        public string Name { get; set; } = "";
+        public string Password { get; set; } = "";
+        public string? StorageHostname { get; set; }
 
-        public List<BunnyPullZone> PullZones { get; set; } = [];
+        // A API devolve null quando não há pull zones vinculadas.
+        public List<BunnyPullZone>? PullZones { get; set; }
     }
 }

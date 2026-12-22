@@ -3,15 +3,30 @@
 This repository contains a utility for uploading and managing files in a Bunny.net Edge Storage Zone, with support for removing old files, purging the cache of related Pull Zones, and integration with GitHub Actions.
 
 ## Overview
-The main project is implemented in .NET 8 and aims to simplify the automated upload of files to Bunny.net Storage. It is ideal for CI/CD pipelines, static website publishing, or large-scale content distribution. It can be used both locally and within GitHub Actions workflows.
+The main project is implemented in .NET 10 and aims to simplify the automated upload of files to Bunny.net Storage. It is ideal for CI/CD pipelines, static website publishing, or large-scale content distribution. It can be used both locally and within GitHub Actions workflows.
 
 ## Features
--Upload of local files/directories to a Bunny.net Edge Storage Zone;
--Optional automatic removal of remote files that no longer exist locally;
--High level of parallelism in operations;
--Optional Purge Cache of Pull Zones linked to the Storage;
--Returns metrics such as total files uploaded, deleted, failed, etc., with direct integration into GitHub Actions;
--Ready-to-use Docker image.
+- Upload of local files/directories to a Bunny.net Edge Storage Zone;
+- Uploads only new or changed files (compared by SHA256);
+- Optional automatic removal of remote files that no longer exist locally, done after the upload so the site is never left without files;
+- `dry_run` to preview uploads and deletions;
+- High level of parallelism, within the Bunny.net API limits, with automatic retries;
+- Optional Purge Cache of Pull Zones linked to the Storage;
+- Returns metrics such as total files uploaded, skipped, deleted and failed to GitHub Actions.
+
+## Inputs
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `storage_zone` | yes | | Storage zone name or ID |
+| `api_key` | yes | | Bunny account API key |
+| `local_path` | yes | | Directory or file to upload |
+| `remote_path` | no | root | Directory in the storage zone that receives the files |
+| `remove_old_files` | no | `false` | Remove files in `remote_path` that do not exist in `local_path` |
+| `purge_after_upload` | no | `false` | Purge the linked pull zones after the upload |
+| `dry_run` | no | `false` | Only list what would be uploaded and deleted |
+
+> With `remove_old_files: true`, everything in `remote_path` that is not in `local_path` is deleted. Use `dry_run: true` first if the zone also holds files from other sources.
 
 ## how to Use
 

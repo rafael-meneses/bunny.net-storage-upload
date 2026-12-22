@@ -1,194 +1,217 @@
-using BunnyCDN.Net.Storage;
 using BunnyUploader;
 using System.Collections.Concurrent;
-using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 
-const int MaxAttempts = 3;
+var uploadOptions = new ParallelOptions { MaxDegreeOfParallelism = 50 };
+var deleteOptions = new ParallelOptions { MaxDegreeOfParallelism = 25 }; // limite da Bunny: 30 por zona
 
-var storageZone = Environment.GetEnvironmentVariable("INPUT_STORAGE_ZONE");
-var apiKey = Environment.GetEnvironmentVariable("INPUT_API_KEY");
-var localPath = Environment.GetEnvironmentVariable("INPUT_LOCAL_PATH");
-var remotePath = Environment.GetEnvironmentVariable("INPUT_REMOTE_PATH") ?? "";
-bool removeOldFiles = Convert.ToBoolean(Environment.GetEnvironmentVariable("INPUT_REMOVE_OLD_FILES"));
-bool purgeAfterUpload = Convert.ToBoolean(Environment.GetEnvironmentVariable("INPUT_PURGE_AFTER_UPLOAD"));
+ConcurrentBag<string> uploaded = [], uploadFailed = [], deleted = [], deleteFailed = [];
+var skipped = 0;
 
-
-if (string.IsNullOrEmpty(storageZone))
+try
 {
-    Console.Error.WriteLine("Error: The 'storage-zone' field is required.");
+    return await RunAsync();
+}
+catch (Exception ex)
+{
+    LogError(ex.Message);
     return 1;
 }
-
-if (string.IsNullOrEmpty(apiKey))
+finally
 {
-    Console.Error.WriteLine("Error: The 'api-key' field is required.");
-    return 1;
+    WriteOutputs();
 }
 
-if (string.IsNullOrEmpty(localPath))
+async Task<int> RunAsync()
 {
-    Console.Error.WriteLine("Error: The 'local-path' field is required.");
-    return 1;
-}
+    var storageZone = RequiredInput("storage_zone");
+    var apiKey = RequiredInput("api_key");
+    var localPath = RequiredInput("local_path");
+    var remotePath = NormalizeRemotePath(Input("remote_path"));
+    var removeOldFiles = BoolInput("remove_old_files");
+    var purgeAfterUpload = BoolInput("purge_after_upload");
+    var dryRun = BoolInput("dry_run");
 
-var fullPath = Path.GetFullPath(Path.Combine(Environment.GetEnvironmentVariable("GITHUB_WORKSPACE") ?? "./", localPath));
-if (!Directory.Exists(fullPath) && !File.Exists(fullPath))
-{
-    Console.Error.WriteLine($"Error: The local path '{fullPath}' was not found.");
-    return 1;
-}
+    // Caminho na zona -> arquivo local
+    var local = FindLocalFiles(localPath, remotePath);
+    Console.WriteLine($"Found {local.Count} local files");
+    if (local.Count == 0)
+        throw new Exception($"No files found in '{localPath}'. Nothing was changed in the storage zone.");
 
-var bunnyStorageZone = await GetBunnyPullZone(storageZone, apiKey);
+    using var bunny = new BunnyClient(apiKey);
+    var zone = await bunny.GetStorageZoneAsync(storageZone);
+    if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+        Console.WriteLine($"::add-mask::{zone.Password}");
 
-var bunnyCDNStorage = new BunnyCDNStorage(bunnyStorageZone.Name, bunnyStorageZone.Password, bunnyStorageZone.Region);
+    var localDirectories = local.Keys.SelectMany(Ancestors).ToHashSet();
+    var remote = await bunny.ListAsync(zone, remotePath, d => removeOldFiles || localDirectories.Contains(d));
+    Console.WriteLine($"Found {remote.Files.Count} remote files in {zone.Name}/{remotePath}");
 
-var options = new ParallelOptions()
-{
-    MaxDegreeOfParallelism = 50 //https://docs.bunny.net/reference/edge-storage-api-limits
-};
-
-ConcurrentBag<string> deletedFiles = [];
-ConcurrentBag<string> deletedFilesFail = [];
-
-if (removeOldFiles)
-{
-    var bunnyFiles = await bunnyCDNStorage.GetStorageObjectsAsync(bunnyStorageZone.Name + "/");
-
-    Console.WriteLine($"{bunnyStorageZone.Name}: {bunnyFiles.Count} files");
-    Console.WriteLine($"Removing old files from Bunny {bunnyStorageZone.Name}...");
-
-    await Parallel.ForEachAsync(bunnyFiles, options, async (file, ct) =>
+    // Envia só o que é novo ou mudou
+    var checksums = new ConcurrentDictionary<string, string>();
+    await Parallel.ForEachAsync(local, async (file, ct) =>
     {
-        var attempt = 0;
-        while (attempt < MaxAttempts)
+        await using var stream = File.OpenRead(file.Value);
+        checksums[file.Key] = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
+    });
+    var toUpload = local.Keys
+        .Where(p => !string.Equals(remote.Files.GetValueOrDefault(p), checksums[p], StringComparison.OrdinalIgnoreCase))
+        .ToList();
+    skipped = local.Count - toUpload.Count;
+
+    var oldFiles = removeOldFiles ? remote.Files.Keys.Where(p => !local.ContainsKey(p)).ToList() : [];
+    var oldDirectories = removeOldFiles ? remote.Directories.Where(d => !localDirectories.Contains(d)).ToList() : [];
+
+    if (dryRun)
+    {
+        foreach (var path in toUpload.Order()) Console.WriteLine($"[dry run] upload {path}");
+        foreach (var path in oldFiles.Order()) Console.WriteLine($"[dry run] delete {path}");
+        Console.WriteLine($"[dry run] {toUpload.Count} to upload, {skipped} unchanged, {oldFiles.Count} to delete. Nothing was changed.");
+        return 0;
+    }
+
+    // Um arquivo antigo cujo nome colide com um novo (pasta x arquivo, ou só maiúsculas diferentes)
+    // sai antes do envio; removê-lo depois poderia levar o novo junto.
+    var localNames = local.Keys.Concat(localDirectories).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    var localFileNames = local.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+    bool Collides(string path) => localNames.Contains(path) || Ancestors(path).Any(localFileNames.Contains);
+
+    await DeleteFilesAsync(bunny, zone, oldFiles.Where(Collides));
+    await DeleteDirectoriesAsync(bunny, zone, oldDirectories.Where(localFileNames.Contains));
+    if (!deleteFailed.IsEmpty) return 1;
+
+    // Páginas HTML por último, para nunca apontarem para um arquivo que ainda não subiu
+    foreach (var batch in toUpload.GroupBy(p => p.EndsWith(".html", StringComparison.OrdinalIgnoreCase)).OrderBy(g => g.Key))
+    {
+        await Parallel.ForEachAsync(batch, uploadOptions, async (path, _) =>
         {
             try
             {
-                await bunnyCDNStorage.DeleteObjectAsync(file.Path);
-                deletedFiles.Add(file.Path);
-                return;
+                await bunny.UploadAsync(zone, local[path], path, checksums[path]);
+                uploaded.Add(path);
             }
-            catch
+            catch (Exception ex)
             {
-                attempt++;
-
-                if (attempt == 3)
-                {
-                    deletedFilesFail.Add(file.Path);
-                    throw;
-                }
-                Thread.Sleep(50);
+                uploadFailed.Add(path);
+                LogError($"Failed to upload {path}: {ex.Message}");
             }
-        }
-    });
+        });
 
-    Console.WriteLine($"Deleted {deletedFiles.Count} files from Bunny {bunnyStorageZone.Name}");
-    if (deletedFilesFail.Count > 0)
-    {
-        Console.WriteLine($"Failed to delete {deletedFilesFail.Count} files from Bunny {bunnyStorageZone.Name}:");
-        foreach (var file in deletedFilesFail)
+        if (!uploadFailed.IsEmpty)
         {
-            Console.Error.WriteLine($"- {file}");
+            LogError($"{uploadFailed.Count} files failed to upload. Old files were kept and the cache was not purged.");
+            return 1;
         }
-        return 1;
     }
+    Console.WriteLine($"Uploaded {uploaded.Count} files ({skipped} unchanged)");
+
+    if (removeOldFiles)
+    {
+        await DeleteFilesAsync(bunny, zone, oldFiles.Where(p => !Collides(p)));
+        if (deleteFailed.IsEmpty)
+            await DeleteDirectoriesAsync(bunny, zone, oldDirectories.Where(d => !Collides(d)));
+        Console.WriteLine($"Deleted {deleted.Count} old files");
+    }
+
+    if (purgeAfterUpload)
+    {
+        foreach (var pullZone in zone.PullZones ?? [])
+        {
+            await bunny.PurgePullZoneAsync(pullZone.Id);
+            Console.WriteLine($"Purged the cache of pull zone {pullZone.Name}");
+        }
+    }
+
+    return deleteFailed.IsEmpty ? 0 : 1;
 }
 
-var files = Directory.EnumerateFiles(fullPath, "*.*", SearchOption.AllDirectories).ToList();
-Console.WriteLine($"Found {files.Count} files to upload to Bunny {bunnyStorageZone.Name}");
-
-ConcurrentBag<string> uploadedFiles = [];
-ConcurrentBag<string> uploadedFilesFail = [];
-
-await Parallel.ForEachAsync(files, options, async (file, ct) =>
-{
-    var relativePath = Path.GetRelativePath(localPath, file);
-
-    var attempt = 0;
-    while (attempt < MaxAttempts)
+async Task DeleteFilesAsync(BunnyClient bunny, BunnyStorageZone zone, IEnumerable<string> paths) =>
+    await Parallel.ForEachAsync(paths, deleteOptions, async (path, _) =>
     {
         try
         {
-            await bunnyCDNStorage.UploadAsync(file, $@"{bunnyStorageZone.Name}/{relativePath}");
-            uploadedFiles.Add(file);
-            return;
+            await bunny.DeleteAsync(zone, path);
+            deleted.Add(path);
         }
-        catch
+        catch (Exception ex)
         {
-            attempt++;
-
-            if (attempt == 3)
-            {
-                uploadedFilesFail.Add(file);
-                throw;
-            }
-            Thread.Sleep(50);
+            deleteFailed.Add(path);
+            LogError($"Failed to delete {path}: {ex.Message}");
         }
-    }
-});
+    });
 
-Console.WriteLine($"Uploaded {uploadedFiles.Count} files to Bunny {bunnyStorageZone.Name}");
-if (uploadedFilesFail.Count > 0)
+// As pastas já estão vazias aqui; sobrar uma não afeta o site, então a falha é só um aviso.
+async Task DeleteDirectoriesAsync(BunnyClient bunny, BunnyStorageZone zone, IEnumerable<string> paths)
 {
-    Console.WriteLine($"Failed to upload {uploadedFilesFail.Count} files to Bunny {storageZone}:");
-    foreach (var file in uploadedFilesFail)
+    foreach (var path in paths.OrderByDescending(p => p.Count(c => c == '/')))
     {
-        Console.Error.WriteLine($"- {file}");
-    }
-    return 1;
-}
-
-if (purgeAfterUpload && bunnyStorageZone.PullZones.Any()) await PurgePullZone(bunnyStorageZone.PullZones, apiKey);
-
-var githubOutputFile = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
-if (!string.IsNullOrEmpty(githubOutputFile))
-{
-    await File.AppendAllTextAsync(githubOutputFile, $"files_uploaded={uploadedFiles.Count}{Environment.NewLine}");
-    await File.AppendAllTextAsync(githubOutputFile, $"files_deleted={deletedFiles.Count}{Environment.NewLine}");
-    await File.AppendAllTextAsync(githubOutputFile, $"files_failed_upload={uploadedFilesFail.Count}{Environment.NewLine}");
-    await File.AppendAllTextAsync(githubOutputFile, $"files_failed_delete={deletedFilesFail.Count}{Environment.NewLine}");
-    await File.AppendAllTextAsync(githubOutputFile, $"uploaded_files_json={JsonSerializer.Serialize(uploadedFiles)}{Environment.NewLine}");
-}
-
-return (uploadedFilesFail.IsEmpty && deletedFilesFail.IsEmpty) ? 0 : 1;
-
-
-async Task<BunnyStorageZone> GetBunnyPullZone(string storageZone, string apiKey)
-{
-    using (HttpClient client = new())
-    {
-        var request = new HttpRequestMessage(HttpMethod.Get, "https://api.bunny.net/storagezone?page=0&perPage=1000&includeDeleted=false");
-        request.Headers.Add("AccessKey", apiKey);
-        request.Headers.Add("accept", "application/json");
-        var response = await client.SendAsync(request);
-        response.EnsureSuccessStatusCode();
-        var responseContent = await response.Content.ReadAsStringAsync();
-
-        var storageZones = JsonSerializer.Deserialize<List<BunnyStorageZone>>(responseContent);
-
-        if (storageZones == null || !storageZones.Any()) throw new Exception("Storage zone not found");
-
-        var selectedZone = storageZones.FirstOrDefault(z => z.Name.ToLower().Equals(storageZone.ToLower()) || z.Id.ToString().Equals(storageZones));
-        if (selectedZone == null) throw new Exception($"Storage zone '{storageZone}' not found.");
-
-        return selectedZone;
-    }
-}
-
-async Task PurgePullZone(List<BunnyPullZone> pullZones, string apiKey)
-{
-    using (HttpClient client = new())
-    {
-        foreach (var pullZone in pullZones)
+        try
         {
-            var request = new HttpRequestMessage(HttpMethod.Post, $"https://api.bunny.net/pullzone/{pullZone.Id}/purgeCache");
-            request.Headers.Add("AccessKey", apiKey);
-            request.Headers.Add("accept", "application/json");
-            var content = new StringContent(string.Empty);
-            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            request.Content = content;
-            await client.SendAsync(request);
+            await bunny.DeleteAsync(zone, path, isDirectory: true);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"::warning::Failed to delete empty directory {path}: {ex.Message}");
         }
     }
+}
+
+static Dictionary<string, string> FindLocalFiles(string localPath, string remotePath)
+{
+    var fullPath = Path.GetFullPath(Path.Combine(Environment.GetEnvironmentVariable("GITHUB_WORKSPACE") ?? "./", localPath));
+    string Remote(string relative) => $"{remotePath}/{relative.Replace(Path.DirectorySeparatorChar, '/')}".TrimStart('/');
+
+    if (File.Exists(fullPath))
+        return new() { [Remote(Path.GetFileName(fullPath))] = fullPath };
+    if (!Directory.Exists(fullPath))
+        throw new Exception($"The local path '{fullPath}' was not found.");
+
+    return Directory.EnumerateFiles(fullPath, "*", SearchOption.AllDirectories)
+        .ToDictionary(f => Remote(Path.GetRelativePath(fullPath, f)));
+}
+
+static IEnumerable<string> Ancestors(string path)
+{
+    for (var i = path.LastIndexOf('/'); i > 0; i = path.LastIndexOf('/', i - 1))
+        yield return path[..i];
+}
+
+static string NormalizeRemotePath(string value)
+{
+    var segments = value.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Where(s => s != ".").ToList();
+    if (segments.Contains("..")) throw new Exception("The 'remote_path' field cannot contain '..'.");
+    return string.Join('/', segments);
+}
+
+static string Input(string name) => Environment.GetEnvironmentVariable($"INPUT_{name.ToUpperInvariant()}")?.Trim() ?? "";
+
+static string RequiredInput(string name) =>
+    Input(name) is { Length: > 0 } value ? value : throw new Exception($"The '{name}' field is required.");
+
+static bool BoolInput(string name)
+{
+    var value = Input(name);
+    if (value == "") return false;
+    return bool.TryParse(value, out var result) ? result : throw new Exception($"The '{name}' field must be 'true' or 'false'.");
+}
+
+static void LogError(string message) =>
+    Console.WriteLine($"::error::{message.Replace("%", "%25").Replace("\r", "%0D").Replace("\n", "%0A")}");
+
+void WriteOutputs()
+{
+    var outputFile = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
+    if (string.IsNullOrEmpty(outputFile)) return;
+
+    File.AppendAllLines(outputFile,
+    [
+        $"files_uploaded={uploaded.Count}",
+        $"files_skipped={skipped}",
+        $"files_deleted={deleted.Count}",
+        $"files_failed_upload={uploadFailed.Count}",
+        $"files_failed_delete={deleteFailed.Count}",
+        $"uploaded_files_json={JsonSerializer.Serialize(uploaded.Order())}",
+    ]);
 }
